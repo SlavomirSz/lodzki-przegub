@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Łódzki Przegub</title>
+<meta name="theme-color" content="#b3141f">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./icon-192.png">
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+html,body{height:100%;overflow:hidden;background:#b3141f;color:#fff;font:16px/1.35 "Roboto Condensed","Arial Narrow",system-ui,sans-serif}
+body{display:flex;flex-direction:column;gap:8px;max-width:560px;margin:auto;padding:calc(8px + env(safe-area-inset-top)) 10px calc(8px + env(safe-area-inset-bottom))}
+header{display:flex;gap:8px;align-items:stretch}
+#board{flex:1;background:#141414;border-radius:6px;padding:5px 10px;color:#ffb21c;font-weight:700;display:flex;justify-content:space-between;text-align:center}
+#board b{display:block;font-size:22px}
+button{font:inherit;font-weight:700;border:0;border-radius:8px;background:#ffd100;color:#1a1a1a;touch-action:none;cursor:pointer}
+header button{width:46px;font-size:20px}
+#stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;position:relative;touch-action:none}
+canvas{display:block;border-radius:6px}
+#screen{position:absolute;inset:0;display:flex;flex-direction:column;gap:12px;align-items:center;justify-content:center;text-align:center;padding:18px;background:#141414e6;border-radius:6px;overflow:auto}
+#screen[hidden]{display:none}
+h1{font-size:clamp(28px,9vw,44px);line-height:1;color:#ffd100}
+#screen button{font-size:20px;padding:14px 30px}
+#pad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(2,52px);gap:6px}
+#pad button{font-size:24px}
+#pad.off{display:none}
+.u{grid-area:1/2}.l{grid-area:2/1}.d{grid-area:2/2}.r{grid-area:2/3}.t{grid-area:1/3;font-size:14px!important;background:#ffffff33!important;color:#fff!important}
+@media(max-height:600px){#pad{grid-template-rows:repeat(2,40px)}}
+</style>
+</head>
+<body>
+<header>
+<div id="board"><span>Wynik<b id="score">0</b></span><span>Pasażerowie<b id="count">0</b></span><span>Rekord<b id="best">0</b></span></div>
+<button id="pause" aria-label="Pauza">⏸</button>
+<button id="mute" aria-label="Dźwięk">🔊</button>
+</header>
+<main id="stage"><canvas id="c"></canvas><div id="screen"></div></main>
+<nav id="pad">
+<button class="u" data-d="0">▲</button><button class="l" data-d="3">◀</button><button class="d" data-d="2">▼</button><button class="r" data-d="1">▶</button>
+</nav>
+<button id="toggle" style="padding:4px;background:none;color:#fff">Pokaż lub ukryj przyciski</button>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),cv=$('c'),g=cv.getContext('2d'),W=15,H=19;
+const DIR=[[0,-1],[1,0],[0,1],[-1,0]];
+const TYPES={
+ norm:{e:'🧍',p:10,grow:1,say:['Do centrum!','Bilet mam. Chyba.','Stoi pan na Bałutach?','Na Retkinię dojadę?']},
+ stud:{e:'🎓',p:25,grow:1,ttl:8,say:['Kolokwium za 5 minut!','Mam zniżkę!','Na Lumumbowo, błagam!']},
+ bag:{e:'🧳',p:30,grow:2,ttl:10,say:['To tylko bagaż podręczny','Jadę na Fabryczną','Przesuńcie się trochę']},
+ kanar:{e:'🕵️',p:60,grow:1,ttl:7,say:['Bileciki do kontroli!','A legitymacja?','Spisujemy!']},
+ rush:{e:'⏰',p:20,grow:1,ttl:8,say:['Godzina szczytu! Punkty x2']}
+};
+const OVER=['Kurs odwołany. Następny za 47 minut.','Objazd przez Widzew. Bardzo duży objazd.','Autobus przepełniony, kierowca też.','Opóźnienie może ulec zmianie. Na gorsze.','Remont! Kto by się w Łodzi spodziewał?','Zajezdnia prosi o kontakt.'];
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+const rnd=a=>a[Math.random()*a.length|0];
+let S=20,bg,state='start',bus,prev,dir,queue,items,walls,score,count,grow,acc,rush=0,parts=[],bubble=null,last=0,overAt=0;
+let best=+store.get('przegub.best')||0,muted=store.get('przegub.mute')==='1',ac;
+
+function audio(){if(!ac){const A=window.AudioContext||window.webkitAudioContext;if(A)ac=new A()}if(ac&&ac.state!=='running')ac.resume()}
+function tone(f,to,dur,type='square',delay=0){
+ if(muted||!ac)return;const t=ac.currentTime+delay,o=ac.createOscillator(),v=ac.createGain();
+ o.type=type;o.frequency.setValueAtTime(f,t);o.frequency.exponentialRampToValueAtTime(to,t+dur);
+ v.gain.setValueAtTime(.12,t);v.gain.exponentialRampToValueAtTime(.001,t+dur);
+ o.connect(v).connect(ac.destination);o.start(t);o.stop(t+dur);
+}
+function free(minDist){
+ const used=new Set([...bus,...walls,...items].map(p=>p.x+','+p.y)),all=[];
+ for(let x=0;x<W;x++)for(let y=0;y<H;y++)
+  if(!used.has(x+','+y)&&Math.abs(x-bus[0].x)+Math.abs(y-bus[0].y)>=minDist)all.push({x,y});
+ return all.length?rnd(all):null;
+}
+function add(type){const p=free(3);if(p)items.push({...p,type,left:TYPES[type].ttl||Infinity})}
+function reset(){
+ bus=[{x:7,y:12},{x:7,y:13},{x:7,y:14}];prev=bus.map(p=>({...p}));dir=0;queue=[];items=[];walls=[];parts=[];bubble=null;
+ score=count=grow=acc=rush=0;
+ for(let i=0;i<3;i++){const p=free(7);if(p)walls.push({...p,e:'🪨'})}
+ add('norm');hud();
+}
+function hud(){$('score').textContent=score;$('count').textContent=count;$('best').textContent=best}
+function show(title,text,btn,extra=''){
+ $('screen').innerHTML=`<h1>${title}</h1><p>${text}</p>${extra}<button id="go">${btn}</button>`;
+ $('screen').hidden=false;$('go').onclick=start;
+}
+function start(){
+ if(state==='over'&&performance.now()-overAt<400)return;
+ audio();if(state!=='pause')reset();state='play';$('screen').hidden=true;tone(440,880,.15);
+}
+function pause(){if(state==='play'){state='pause';show('Postój','Kierowca ma przerwę.','Jedź dalej')}}
+function turn(d){
+ if(state!=='play')return;
+ const from=queue.length?queue[queue.length-1]:dir;
+ if(d!==from&&d!==(from+2)%4&&queue.length<2)queue.push(d);
+}
+function crash(why){
+ state='over';overAt=performance.now();
+ tone(300,40,.6,'sawtooth');if(navigator.vibrate)navigator.vibrate(150);
+ const record=score>best;if(record){best=score;store.set('przegub.best',best)}hud();
+ show('Koniec kursu',`${why}<br><br>${rnd(OVER)}`,'Zagraj ponownie',`<p><b>${record?'Nowy rekord: ':'Wynik: '}${score}</b><br>Zabrani pasażerowie: ${count}</p>`);
+}
+function step(){
+ if(queue.length)dir=queue.shift();
+ const h={x:bus[0].x+DIR[dir][0],y:bus[0].y+DIR[dir][1]},same=p=>p.x===h.x&&p.y===h.y;
+ if(h.x<0||h.y<0||h.x>=W||h.y>=H)return crash('Wyjechałeś poza granice Łodzi.');
+ if(walls.some(same))return crash('Wjechałeś w przeszkodę na drodze.');
+ if((grow?bus:bus.slice(0,-1)).some(same))return crash('Przegub zawinął się sam o siebie.');
+ prev=bus.map(p=>({...p}));bus.unshift(h);
+ if(grow)grow--;else bus.pop();
+ const i=items.findIndex(same);if(i>=0)collect(items.splice(i,1)[0]);
+}
+function collect(it){
+ const t=TYPES[it.type],pts=t.p*(rush>0?2:1);
+ score+=pts;count++;grow+=t.grow;
+ bubble={x:it.x,y:it.y,text:`+${pts} ${rnd(t.say)}`,life:2};
+ for(let k=0;k<18;k++){const a=Math.random()*6.28,v=1+Math.random()*4;parts.push({x:it.x+.5,y:it.y+.5,vx:Math.cos(a)*v,vy:Math.sin(a)*v,life:.7,c:rnd(['#ffd100','#fff','#e3202f'])})}
+ if(it.type==='rush'){rush=7;tone(330,1320,.4,'sawtooth')}
+ else{tone(660,990,.08);tone(990,1320,.1,'square',.08)}
+ /* Kontrola biletów ma swoją cenę: nowy remont */
+ if(it.type==='kanar'||count%5===0){const p=free(6);if(p)walls.push({...p,e:'🚧'})}
+ if(it.type==='norm'){
+  add('norm');
+  if(count>1&&Math.random()<.45&&!items.some(o=>o.type!=='norm'))add(rnd(['stud','bag','kanar','rush']));
+ }
+ hud();
+}
+function update(dt){
+ rush=Math.max(0,rush-dt);
+ items.forEach(o=>o.left-=dt);items=items.filter(o=>o.left>0);
+ if(!items.some(o=>o.type==='norm'))add('norm');
+ acc+=dt;
+ const gap=Math.max(.1,.24-count*.004)*(rush>0?.7:1);
+ if(acc>=gap){acc-=gap;step()}
+ return gap;
+}
+function box(x,y,w,h,r,c){g.fillStyle=c;g.beginPath();if(g.roundRect)g.roundRect(x,y,w,h,r);else g.rect(x,y,w,h);g.fill()}
+function text(t,x,y,size,c='#fff'){g.font=`700 ${size}px "Arial Narrow",system-ui,sans-serif`;g.textAlign='center';g.textBaseline='middle';g.fillStyle=c;g.fillText(t,x,y)}
+function paintBg(){
+ g.fillStyle='#3a3d42';g.fillRect(0,0,W*S,H*S);
+ g.fillStyle='#ffffff08';for(let x=0;x<W;x++)for(let y=0;y<H;y++)if((x+y)%2)g.fillRect(x*S,y*S,S,S);
+ /* torowisko */
+ g.fillStyle='#ffffff25';for(let y=0;y<H*S;y+=S/2)g.fillRect(3.1*S,y,1.8*S,3);
+ g.fillRect(3.4*S,0,2,H*S);g.fillRect(4.6*S,0,2,H*S);
+ g.strokeStyle='#ffffff30';g.lineWidth=2;g.setLineDash([S/2,S/2]);g.beginPath();g.moveTo(0,9.5*S);g.lineTo(W*S,9.5*S);g.stroke();g.setLineDash([]);
+ [['BAŁUTY',8,2],['RETKINIA',3,16],['WIDZEW',12,7],['GÓRNA',11,17],['PIOTRKOWSKA',8,10]].forEach(([n,x,y])=>text(n,x*S,y*S,S*.9,'#ffffff35'));
+ bg=document.createElement('canvas');bg.width=cv.width;bg.height=cv.height;bg.getContext('2d').drawImage(cv,0,0);
+}
+function resize(){
+ const r=$('stage').getBoundingClientRect(),d=window.devicePixelRatio||1;
+ S=Math.max(8,Math.floor(Math.min(r.width/W,r.height/H)));
+ cv.style.width=W*S+'px';cv.style.height=H*S+'px';cv.width=Math.round(W*S*d);cv.height=Math.round(H*S*d);
+ g.setTransform(d,0,0,d,0,0);paintBg();
+}
+function draw(f,dt){
+ g.drawImage(bg,0,0,W*S,H*S);
+ walls.forEach(w=>text(w.e,(w.x+.5)*S,(w.y+.55)*S,S*.85));
+ items.forEach(o=>{
+  if(o.left<2.5&&(o.left*6|0)%2)return;
+  box(o.x*S+1,o.y*S+1,S-2,S-2,S/2,o.type==='norm'?'#fff':'#ffd100');
+  text(TYPES[o.type].e,(o.x+.5)*S,(o.y+.55)*S,S*.7,'#000');
+ });
+ for(let i=bus.length-1;i>=0;i--){
+  const a=prev[i]||prev[prev.length-1],b=bus[i],x=(a.x+(b.x-a.x)*f)*S,y=(a.y+(b.y-a.y)*f)*S;
+  box(x+1,y+1,S-2,S-2,S*.22,i&&i%2===0?'#ffd100':'#d91c2a');
+  if(i){box(x+S*.22,y+S*.22,S*.56,S*.56,3,'#bfe6ff');continue}
+  g.save();g.translate(x+S/2,y+S/2);g.rotate(dir*Math.PI/2);
+  box(-S*.38,-S*.38,S*.76,S*.24,3,'#bfe6ff');box(-S*.45,S*.05,S*.9,S*.16,1,'#ffd100');
+  box(-S*.36,-S*.5,S*.18,S*.1,1,'#fff6b0');box(S*.18,-S*.5,S*.18,S*.1,1,'#fff6b0');g.restore();
+ }
+ parts=parts.filter(p=>(p.life-=dt)>0);
+ parts.forEach(p=>{p.x+=p.vx*dt;p.y+=p.vy*dt;g.fillStyle=p.c;g.fillRect(p.x*S-2,p.y*S-2,4,4)});
+ if(bubble&&(bubble.life-=dt)>0){
+  const size=Math.max(12,S*.65);g.font=`700 ${size}px "Arial Narrow",system-ui,sans-serif`;
+  const w=Math.min(g.measureText(bubble.text).width+14,W*S),x=Math.max(w/2,Math.min(W*S-w/2,(bubble.x+.5)*S)),y=Math.max(size,(bubble.y-.8)*S);
+  box(x-w/2,y-size*.8,w,size*1.6,7,'#fff');text(bubble.text,x,y,size,'#111');
+ }
+ if(rush>0)text(`SZCZYT x2: ${Math.ceil(rush)} s`,W*S/2,S,S*.9,'#ffd100');
+}
+let gap=.24;
+function loop(now){
+ const dt=Math.min(.05,(now-last)/1000||0);last=now;
+ if(state==='play')gap=update(dt);
+ draw(state==='play'?Math.min(1,acc/gap):1,state==='pause'?0:dt);
+ requestAnimationFrame(loop);
+}
+const KEYS={ArrowUp:0,KeyW:0,ArrowRight:1,KeyD:1,ArrowDown:2,KeyS:2,ArrowLeft:3,KeyA:3};
+addEventListener('keydown',e=>{
+ if(e.code in KEYS){e.preventDefault();turn(KEYS[e.code])}
+ else if(e.code==='Space'||e.code==='Enter'){e.preventDefault();if(!e.repeat&&state!=='play')start()}
+ else if(e.code==='KeyP'||e.code==='Escape')pause();
+});
+let origin=null;
+$('stage').addEventListener('pointerdown',e=>{origin={x:e.clientX,y:e.clientY}});
+$('stage').addEventListener('pointermove',e=>{
+ if(!origin)return;const dx=e.clientX-origin.x,dy=e.clientY-origin.y;
+ if(Math.max(Math.abs(dx),Math.abs(dy))<22)return;
+ turn(Math.abs(dx)>Math.abs(dy)?(dx>0?1:3):(dy>0?2:0));origin={x:e.clientX,y:e.clientY};
+});
+['pointerup','pointercancel'].forEach(n=>addEventListener(n,()=>origin=null));
+$('pad').addEventListener('pointerdown',e=>{const d=e.target.dataset.d;if(d!==undefined){e.preventDefault();turn(+d)}});
+const muteIcon=()=>$('mute').textContent=muted?'🔇':'🔊';
+$('mute').onclick=()=>{muted=!muted;store.set('przegub.mute',muted?'1':'0');muteIcon();audio()};
+$('pause').onclick=pause;
+$('toggle').onclick=()=>{$('pad').classList.toggle('off');store.set('przegub.pad',$('pad').className);resize()};
+$('pad').className=store.get('przegub.pad')||'';
+document.addEventListener('visibilitychange',()=>{if(document.hidden)pause()});
+new ResizeObserver(resize).observe($('stage'));
+muteIcon();resize();reset();
+show('Łódzki Przegub','Zbieraj pasażerów i nie zawiń się w przegub.<br>Przesuwaj palcem po planszy albo użyj strzałek.','Ruszaj z zajezdni','<p>🧍 10 pkt &nbsp; 🎓 25 pkt &nbsp; 🧳 30 pkt, dłuższy ogon<br>🕵️ 60 pkt, ale dochodzi remont<br>⏰ szybciej, punkty x2</p>');
+requestAnimationFrame(loop);
+if('serviceWorker' in navigator)navigator.serviceWorker.register('./sw.js').catch(()=>{});
+</script>
+</body>
+</html>
